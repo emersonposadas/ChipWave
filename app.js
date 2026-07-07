@@ -56,6 +56,7 @@ const MIX_SCOPE_VISUAL_GAIN = 1.65;
 const FAVORITES_STORAGE_KEY = "chipwave:favorites:v1";
 const EMBED_WIDTH = 380;
 const EMBED_HEIGHT = 342;
+const CONTINUOUS_PLAYBACK_ENABLED = true;
 const IS_EMBED_MODE = new URLSearchParams(window.location.search).get("embed") === "1";
 
 const VISUAL_TUNING = {
@@ -88,6 +89,8 @@ let currentTrack = 0;
 let lastPcmPeak = 0;
 let lastGmeError = 0;
 let audioUnlocked = false;
+let continuousAdvancePending = false;
+let continuousAdvanceSerial = 0;
 
 const mutedChannels = [false, false, false, false, false];
 
@@ -328,6 +331,19 @@ function saveFavorites() {
 
 function getCurrentCatalogItem() {
   return catalogItems.find(item => item && item.path === catalogSelect.value) || null;
+}
+
+function getPlayableCatalogItems() {
+  return catalogItems.filter(item => item && item.path);
+}
+
+function getCatalogIndex(path = catalogSelect.value) {
+  return getPlayableCatalogItems().findIndex(item => item.path === path);
+}
+
+function getCatalogItemTrackCount(item) {
+  const count = Number(item && item.songs);
+  return Number.isFinite(count) && count > 0 ? Math.floor(count) : 1;
 }
 
 function getFavoriteKey(path, track) {
@@ -826,7 +842,17 @@ async function selectTrackOffset(offset, autoplay = isPlaying) {
   if (!currentBytes) return;
 
   const count = getTrackCount();
-  const nextTrack = (currentTrack + offset + count) % count;
+  const rawNextTrack = currentTrack + offset;
+
+  if (rawNextTrack >= count) {
+    const loaded = await selectCatalogOffset(1, 0, autoplay);
+    if (loaded) return;
+  } else if (rawNextTrack < 0) {
+    const loaded = await selectCatalogOffset(-1, -1, autoplay);
+    if (loaded) return;
+  }
+
+  const nextTrack = (rawNextTrack + count) % count;
   setCurrentTrack(nextTrack);
   updateShareUrlState();
   updateFavoriteUI();
@@ -837,6 +863,27 @@ async function selectTrackOffset(offset, autoplay = isPlaying) {
     setStatus("NSF cargado", "");
     setHelp(`${getCurrentDisplayTitle()} · Track ${currentTrack + 1}.`, "ok");
   }
+}
+
+async function selectCatalogOffset(offset, trackIndex, autoplay = isPlaying) {
+  const playableItems = getPlayableCatalogItems();
+  if (!playableItems.length || !catalogSelect.value) return false;
+
+  const currentIndex = getCatalogIndex();
+  if (currentIndex < 0) return false;
+
+  const nextIndex = (currentIndex + offset + playableItems.length) % playableItems.length;
+  const nextItem = playableItems[nextIndex];
+  if (!nextItem || !nextItem.path || nextItem.path === catalogSelect.value) return false;
+
+  const nextTrack = trackIndex < 0 ? getCatalogItemTrackCount(nextItem) - 1 : trackIndex;
+  catalogSelect.value = nextItem.path;
+
+  return fetchAndLoad(nextItem.path, {
+    autoplay,
+    trackIndex: nextTrack,
+    catalogLabel: true
+  });
 }
 
 async function ensureAudio() {
@@ -1016,7 +1063,7 @@ function createGmeInstance(track) {
     emu = Module.getValue(ref, "i32");
 
     try {
-      Module.ccall("gme_ignore_silence", "number", ["number", "number"], [emu, 1]);
+      Module.ccall("gme_ignore_silence", "number", ["number", "number"], [emu, 0]);
     } catch {}
 
     const startResult = Module.ccall(
@@ -1146,7 +1193,7 @@ function processAudio(event) {
     if (Module.ccall("gme_track_ended", "number", ["number"], [gme.emu]) === 1) {
       left.fill(0);
       right.fill(0);
-      stopPlayback(false);
+      handleTrackEnded();
       return;
     }
 
@@ -1197,6 +1244,28 @@ function processAudio(event) {
     left.fill(0);
     right.fill(0);
   }
+}
+
+function handleTrackEnded() {
+  if (continuousAdvancePending) return;
+
+  stopPlayback(false, false);
+
+  if (!CONTINUOUS_PLAYBACK_ENABLED) return;
+
+  const advanceSerial = ++continuousAdvanceSerial;
+  continuousAdvancePending = true;
+  window.setTimeout(async () => {
+    if (advanceSerial !== continuousAdvanceSerial) return;
+
+    try {
+      await selectTrackOffset(1, true);
+    } finally {
+      if (advanceSerial === continuousAdvanceSerial) {
+        continuousAdvancePending = false;
+      }
+    }
+  }, 0);
 }
 
 function renderChannelScopes() {
@@ -1269,7 +1338,12 @@ function pause() {
   setHelp("Pausado", "");
 }
 
-function stopPlayback(resetStatus = true) {
+function stopPlayback(resetStatus = true, cancelContinuousAdvance = true) {
+  if (cancelContinuousAdvance) {
+    continuousAdvancePending = false;
+    continuousAdvanceSerial += 1;
+  }
+
   isPlaying = false;
   closeGme();
 
